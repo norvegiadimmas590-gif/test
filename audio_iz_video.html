@@ -39,6 +39,8 @@ video{width:100%;max-height:60vh;margin-top:12px}
 <body>
 <main>
 <div class="tabs" role="tablist"><button role="tab" id="tabA" aria-selected="true">Аудио из видео</button><button role="tab" id="tabV" aria-selected="false">Уменьшить видео</button></div>
+<div class="card err" id="diag">Скрипт страницы не запустился.</div>
+<script>addEventListener('error',function(e){var d=document.getElementById('diag');if(d)d.textContent='Ошибка скрипта: '+e.message+' (строка '+e.lineno+')'})</script>
 <section id="secA">
 <h1>Звук из видео</h1>
 <p>Видео вырезается, звук копируется байт в байт, без перекодирования. Файл никуда не отправляется.</p>
@@ -671,7 +673,8 @@ $(‘tabA’).setAttribute(‘aria-selected’,!video);$(‘tabV’).setAttribut
 $(‘tabA’).onclick=()=>tab(false);$(‘tabV’).onclick=()=>tab(true);
 $(‘vgo’).onclick=compress;
 $(‘vshare’).onclick=async()=>{try{await navigator.share({files:[vfile]})}catch(e){}};
+$(‘diag’).remove();
 </script>
 
 </body>
-</html>o
+</html>
