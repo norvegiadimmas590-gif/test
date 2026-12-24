@@ -37,7 +37,7 @@ video{width:100%;max-height:60vh;margin-top:12px}
 </head>
 <body>
 <main>
-<div class="tabs" role="tablist"><button role="tab" id="tabA" aria-selected="true">Аудио из видео</button><button role="tab" id="tabV" aria-selected="false">Уменьшить видео</button></div>
+<div class="tabs" role="tablist"><button role="tab" id="tabA" aria-selected="true">Аудио из видео</button><button role="tab" id="tabV" aria-selected="false">Уменьшить видео</button><button role="tab" id="tabS" aria-selected="false">Разделить аудио</button></div>
 <div class="card err" id="diag">Скрипт страницы не запустился.</div>
 <script>addEventListener('error',function(e){var d=document.getElementById('diag');if(d)d.textContent='Ошибка скрипта: '+e.message+' (строка '+e.lineno+')'})</script>
 <section id="secA">
@@ -71,6 +71,21 @@ video{width:100%;max-height:60vh;margin-top:12px}
     <a class="btn" id="vsave">Сохранить видео</a>
     <button class="btn alt" id="vshare">Поделиться</button>
   </div>
+</div>
+</section>
+<section id="secS" hidden>
+<h1>Разделить аудио</h1>
+<p>Аудио режется на равные куски без перекодирования. Файл никуда не отправляется.</p>
+<label class="btn">Выбрать аудио<input type="file" id="pick3" accept="audio/*,.mp3,.m4a,.aac,.wav"></label>
+<div class="card">
+  <div id="ssrc">Подходят MP3, M4A, AAC и WAV.</div>
+  <label>Как делить<select id="smode"><option value="n">На число частей</option><option value="t">По длине части</option></select></label>
+  <label><span id="slabel">Число частей</span><input type="text" id="sval" inputmode="numeric" autocomplete="off" value="2"></label>
+  <div id="sest"></div>
+  <button class="btn" id="sgo" disabled>Разделить</button>
+  <div id="sstat" hidden aria-live="polite"></div>
+  <button class="btn alt" id="sall" hidden>Поделиться всеми частями</button>
+  <div id="slist"></div>
 </div>
 </section>
 </main>
@@ -639,7 +654,7 @@ async function mux(t,{out,parts,avcC,color}){
 }
 async function compress(){
   if(busy||!vid)return;busy=true;
-  const controls=['file','pick2','vgo','vres','vq','vsize'];controls.forEach(i=>$(i).disabled=true);
+  const controls=['file','pick2','pick3','vgo','vres','vq','vsize'];controls.forEach(i=>$(i).disabled=true);
   $('vres_out').hidden=true;$('vstat').hidden=false;$('vbar').hidden=false;$('vbar').value=0;$('vtext').className='';
   $('vtext').textContent='Сжимаю… Не сворачивайте страницу и не выключайте экран.';
   let lock=null;try{lock=await navigator.wakeLock?.request('screen')}catch(e){}
@@ -665,13 +680,205 @@ async function compress(){
 }
 $('vres').onchange=$('vq').onchange=$('vsize').oninput=estimate;
 $('pick2').onchange=e=>{const f=e.target.files[0];e.target.value='';offer(f)};
-function tab(video){
-  $('secA').hidden=video;$('secV').hidden=!video;
-  $('tabA').setAttribute('aria-selected',!video);$('tabV').setAttribute('aria-selected',video);
+function tab(name){
+  for(const k of ['A','V','S']){$('sec'+k).hidden=k!==name;$('tab'+k).setAttribute('aria-selected',k===name)}
 }
-$('tabA').onclick=()=>tab(false);$('tabV').onclick=()=>tab(true);
+for(const k of ['A','V','S'])$('tab'+k).onclick=()=>tab(k);
 $('vgo').onclick=compress;
 $('vshare').onclick=async()=>{try{await navigator.share({files:[vfile]})}catch(e){}};
+/* ---------- деление аудио на равные куски ---------- */
+let au=null,surls=[],sfiles=[];
+const le=(v,n)=>be(v,n).reverse();
+/* MP3 и AAC (ADTS): список кадров с позицией, размером и длительностью */
+function mpegFrame(u,p){
+  if(p+7>u.length||u[p]!==255||(u[p+1]&0xE0)!==0xE0)return null;
+  const ver=(u[p+1]>>3)&3, layer=(u[p+1]>>1)&3;
+  if(layer===0){
+    if((u[p+1]&0xF0)!==0xF0)return null;
+    const sr=[96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350][(u[p+2]>>2)&15];
+    const len=((u[p+3]&3)<<11)|(u[p+4]<<3)|(u[p+5]>>5);
+    return sr&&len>=7?{len,dur:1024*((u[p+6]&3)+1)/sr,aac:true}:null;
+  }
+  const bi=u[p+2]>>4, si=(u[p+2]>>2)&3, pad=(u[p+2]>>1)&1, v1=ver===3;
+  if(ver===1||si===3||bi===0||bi===15)return null;
+  const table=v1?(layer===3?[32,64,96,128,160,192,224,256,288,320,352,384,416,448]:layer===2?[32,48,56,64,80,96,112,128,160,192,224,256,320,384]:[32,40,48,56,64,80,96,112,128,160,192,224,256,320])
+    :(layer===3?[32,48,56,64,80,96,112,128,144,160,176,192,224,256]:[8,16,24,32,40,48,56,64,80,96,112,128,144,160]);
+  const br=table[bi-1]*1000, sr=[44100,48000,32000][si]/(v1?1:ver===2?2:4);
+  const len=layer===3?(Math.floor(12*br/sr)+pad)*4:Math.floor((layer===1&&!v1?72:144)*br/sr)+pad;
+  return {len,dur:(layer===3?384:layer===1&&!v1?576:1152)/sr,aac:false};
+}
+async function openMpeg(file){
+  const u=await read(file,0,file.size),frames=[];let p=0;
+  while(str(u,p,3)==='ID3')p+=10+((u[p+6]<<21)|(u[p+7]<<14)|(u[p+8]<<7)|u[p+9])+(u[p+5]&16?10:0);
+  let synced=false,aac=false;
+  while(p<u.length){
+    const f=mpegFrame(u,p);
+    /* после сбоя верим кадру, только если за ним идёт следующий */
+    if(f&&p+f.len<=u.length&&(synced||p+f.len===u.length||mpegFrame(u,p+f.len))){
+      const info=!frames.length&&!f.aac&&/Xing|Info|VBRI/.test(str(u,p,Math.min(f.len,64)));
+      if(!info){frames.push({off:p,size:f.len,dur:f.dur});aac=f.aac}
+      p+=f.len;synced=true;
+    }else{p++;synced=false}
+  }
+  if(!frames.length)throw new Error('Не нашёл звуковые кадры в файле.');
+  return {kind:'mpeg',ext:aac?'aac':'mp3',mime:aac?'audio/aac':'audio/mpeg',units:frames};
+}
+/* M4A: кадры берём из таблиц MP4 */
+async function openM4a(file){
+  const info=await openMp4(file), track=info.tracks[0];
+  if(!track)throw new Error('В файле нет звука.');
+  if(info.fragmented||isPcm(track.codec))throw new Error('Такой вид M4A/MOV пока не делится. Подойдут обычный M4A, MP3, AAC или WAV.');
+  const stbl=path(track.trak,'mdia','minf','stbl'), co=child(stbl,'stco')||child(stbl,'co64'), wide=co.type==='co64';
+  const stsc=child(stbl,'stsc').body, stsz=child(stbl,'stsz').body, stts=child(stbl,'stts').body;
+  const mdhd=path(track.trak,'mdia','mdhd').body, ts=u32(mdhd,mdhd[0]===1?20:12);
+  const fixed=u32(stsz,4), n=u32(stsz,8), units=[], nE=u32(stsc,4);
+  for(let c=0,e=0;c<u32(co.body,4)&&units.length<n;c++){
+    while(e+1<nE&&u32(stsc,8+(e+1)*12)<=c+1)e++;
+    let off=wide?u64(co.body,8+c*8):u32(co.body,8+c*4);
+    for(let k=u32(stsc,12+e*12);k>0&&units.length<n;k--){
+      const size=fixed||u32(stsz,12+units.length*4);
+      if(off+size>file.size)throw new Error('Файл обрезан: часть звука отсутствует.');
+      units.push({off,size});off+=size;
+    }
+  }
+  let i=0;
+  for(let e=0;e<u32(stts,4);e++)for(let k=u32(stts,8+e*8),d=u32(stts,12+e*8);k>0&&i<units.length;k--,i++){units[i].ticks=d;units[i].dur=d/ts}
+  return {kind:'m4a',ext:'m4a',mime:'audio/mp4',units,info,track,ts};
+}
+async function openWav(file){
+  let p=12,fmt=null,data=null;
+  while(p+8<=file.size){
+    const h=await read(file,p,p+8), id=str(h,0,4), len=dv(h).getUint32(4,true);
+    if(id==='fmt ')fmt=await read(file,p+8,p+8+len);
+    if(id==='data'){data={off:p+8,len:Math.min(len,file.size-p-8)};break}
+    p+=8+len+(len&1);
+  }
+  if(!fmt||!data)throw new Error('Повреждённый WAV: нет звуковых данных.');
+  const rate=dv(fmt).getUint32(8,true), block=dv(fmt).getUint16(12,true);
+  return {kind:'wav',ext:'wav',mime:'audio/wav',fmt,data,rate,block,dur:data.len/rate};
+}
+async function openAudio(file){
+  const h=await read(file,0,12);
+  let a;
+  if(str(h,0,4)==='RIFF'&&str(h,8,4)==='WAVE')a=await openWav(file);
+  else if(str(h,4,4)==='ftyp')a=await openM4a(file);
+  else if(str(h,0,3)==='ID3'||(h[0]===255&&(h[1]&0xE0)===0xE0))a=await openMpeg(file);
+  else throw new Error('Этот формат не поддерживается. Подходят MP3, M4A, AAC и WAV.');
+  a.file=file;
+  if(a.units)a.dur=a.units.reduce((s,x)=>s+x.dur,0);
+  return a;
+}
+/* куски оригинала без копирования в память; соседние склеиваются */
+function slices(file,units){
+  const r=[];
+  for(const x of units){const last=r[r.length-1];if(last&&last[1]===x.off)last[1]+=x.size;else r.push([x.off,x.off+x.size])}
+  return r.map(([a,b])=>file.slice(a,b));
+}
+function m4aPart(a,units){
+  const sec=units.reduce((s,x)=>s+x.dur,0), ticks=units.reduce((s,x)=>s+x.ticks,0);
+  const mvhd=a.info.parts.find(b=>b.type==='mvhd').body, mts=u32(mvhd,mvhd[0]===1?20:12), movie=Math.round(sec*mts);
+  const full=(type,...p)=>box(type,be(0,4),...p);
+  const ftyp=ftypFor(a.track), total=units.reduce((s,x)=>s+x.size,0);
+  const runs=[];for(const x of units){const r=runs[runs.length-1];if(r&&r[1]===x.ticks)r[0]++;else runs.push([1,x.ticks])}
+  const setDur=(raw,v0,v1,val)=>{const r=raw.slice();if(r[8]===1)r.set(be(val,8),v1);else r.set(be(val,4),v0);return r};
+  const stbl=box('stbl',child(path(a.track.trak,'mdia','minf','stbl'),'stsd').raw,
+    full('stts',be(runs.length,4),...runs.map(([c,d])=>cat([be(c,4),be(d,4)]))),
+    full('stsc',be(1,4),be(1,4),be(units.length,4),be(1,4)),
+    full('stsz',be(0,4),be(units.length,4),...units.map(x=>be(x.size,4))),
+    full('stco',be(1,4),be(ftyp.length+16,4)));
+  const walk=b=>{
+    if(b.type==='stbl')return stbl;
+    if(['trak','mdia','minf'].includes(b.type))return box(b.type,...kids(b.body).filter(x=>x.type!=='edts'&&x.type!=='tref').map(walk));
+    if(b.type==='tkhd'){const r=setDur(b.raw,28,36,movie);r[11]|=3;return r}
+    if(b.type==='mdhd')return setDur(b.raw,24,32,ticks);
+    return b.raw;
+  };
+  const moov=box('moov',setDur(a.info.parts.find(b=>b.type==='mvhd').raw,24,32,movie),walk(a.track.trak));
+  return [ftyp,cat([be(1,4),chars('mdat'),be(total+16,8)]),...slices(a.file,units),moov];
+}
+const clock=t=>{t=Math.round(t);const h=Math.floor(t/3600),m=Math.floor(t/60)%60,sec=String(t%60).padStart(2,'0');return h?`${h}:${String(m).padStart(2,'0')}:${sec}`:`${m}:${sec}`};
+/* границы кусков в секундах или строка с объяснением */
+function cuts(){
+  const v=$('sval').value.trim().replace(',','.');
+  if($('smode').value==='n'){
+    const n=+v;
+    if(!Number.isInteger(n)||n<2||n>200)return 'Введите целое число от 2 до 200';
+    return Array.from({length:n+1},(_,i)=>a_dur(i/n));
+  }
+  const m=v.match(/^(\d+):([0-5]?\d)$/), len=m?+m[1]*60+ +m[2]:+v*60;
+  if(!(len>0))return 'Введите минуты (например 5) или мин:сек (например 1:30)';
+  const n=Math.ceil(au.dur/len-.001);
+  if(n<2)return `Аудио длится ${clock(au.dur)}, укажите длину меньше`;
+  if(n>200)return 'Получится больше 200 частей, укажите длину больше';
+  return Array.from({length:n+1},(_,i)=>Math.min(i*len,au.dur));
+}
+const a_dur=k=>au.dur*k;
+function sestimate(){
+  if(!au)return;
+  const c=cuts(), bad=typeof c==='string';
+  $('sgo').disabled=bad;
+  if(bad){$('sest').textContent=c;return}
+  const n=c.length-1, first=c[1]-c[0], tail=c[n]-c[n-1];
+  $('sest').textContent=`Частей: ${n}, по ${clock(first)}`+(Math.abs(first-tail)>1?`, последняя ${clock(tail)}`:'');
+}
+function sclear(){
+  surls.forEach(u=>URL.revokeObjectURL(u));surls=[];sfiles=[];
+  $('slist').textContent='';$('sall').hidden=true;$('sstat').hidden=true;$('sstat').className='';
+}
+const ssay=(text,err)=>{$('sstat').hidden=false;$('sstat').textContent=text;$('sstat').className=err?'err':''};
+$('pick3').onchange=async e=>{
+  const file=e.target.files[0];e.target.value='';
+  if(!file||busy)return;
+  sclear();au=null;$('sgo').disabled=true;$('sest').textContent='';$('ssrc').textContent='Читаю файл…';
+  try{au=await openAudio(file)}
+  catch(err){$('ssrc').textContent=err.message;return}
+  $('ssrc').textContent=`${file.name}: ${clock(au.dur)}, ${mb(file.size)}`;
+  sestimate();
+};
+$('smode').onchange=()=>{
+  const n=$('smode').value==='n';
+  $('slabel').textContent=n?'Число частей':'Длина части, минут или мин:сек';
+  $('sval').value=n?'2':'5';$('sval').inputMode=n?'numeric':'text';
+  sclear();sestimate();
+};
+$('sval').oninput=()=>{sclear();sestimate()};
+$('sgo').onclick=()=>{
+  if(!au||busy)return;
+  const c=cuts();if(typeof c==='string')return;
+  sclear();
+  try{
+    const n=c.length-1, base=au.file.name.replace(/\.[^.]*$/,'');
+    let i=0,t=0;
+    for(let k=0;k<n;k++){
+      let parts,sec;
+      if(au.kind==='wav'){
+        const at=x=>k===n-1&&x===c[n]?au.data.len:Math.round(x*au.rate/au.block)*au.block;
+        const from=at(c[k]),to=at(c[k+1]),len=to-from;
+        parts=[cat([chars('RIFF'),le(4+8+au.fmt.length+(au.fmt.length&1)+8+len+(len&1),4),chars('WAVEfmt '),le(au.fmt.length,4),au.fmt,zeros(au.fmt.length&1),chars('data'),le(len,4)]),au.file.slice(au.data.off+from,au.data.off+to),zeros(len&1)];
+        sec=len/au.rate;
+      }else{
+        const start=i, begin=t;
+        /* режем по ближайшей границе кадра */
+        while(i<au.units.length&&(k===n-1||t+au.units[i].dur/2<c[k+1])){t+=au.units[i].dur;i++}
+        const units=au.units.slice(start,i);
+        if(!units.length)throw new Error('Куски получаются слишком короткими.');
+        parts=au.kind==='m4a'?m4aPart(au,units):slices(au.file,units);
+        sec=t-begin;
+      }
+      const f=new File(parts,`${base}_${String(k+1).padStart(String(n).length,'0')}.${au.ext}`,{type:au.mime});
+      const url=URL.createObjectURL(f);surls.push(url);sfiles.push(f);
+      const link=document.createElement('a');link.className='btn alt';link.href=url;link.download=f.name;
+      link.textContent=`Сохранить ${f.name} (${clock(sec)}, ${mb(f.size)})`;
+      $('slist').append(link);
+    }
+    ssay(`Готово, частей: ${n}`);
+    $('sall').hidden=!(navigator.canShare&&navigator.canShare({files:sfiles}));
+  }catch(err){sclear();ssay(err.message,true)}
+};
+$('sall').onclick=async()=>{
+  try{await navigator.share({files:sfiles})}
+  catch(e){if(e.name!=='AbortError')ssay('Не получилось поделиться всеми. Сохраните части по одной.',true)}
+};
 $('diag').remove();
 </script>
 </body>
