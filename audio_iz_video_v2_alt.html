@@ -25,8 +25,8 @@ progress{width:100%;height:12px;accent-color:var(--acc)}
 audio{width:100%;margin-top:12px}
 .err{color:var(--err)}
 [hidden]{display:none!important}
-.tabs{display:flex;gap:6px;margin-bottom:12px}
-.tabs button{flex:1;min-height:48px;border:2px solid var(--acc);border-radius:10px;background:transparent;color:var(--acc);font:600 15px system-ui,sans-serif;cursor:pointer}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.tabs button{flex:1 1 40%;min-height:48px;border:2px solid var(--acc);border-radius:10px;background:transparent;color:var(--acc);font:600 15px system-ui,sans-serif;cursor:pointer}
 .tabs button[aria-selected=true]{background:var(--acc);color:var(--on)}
 h2{font-size:20px;margin:0 0 4px}
 .card label{display:block;margin-top:10px;color:var(--mut)}
@@ -37,7 +37,7 @@ video{width:100%;max-height:60vh;margin-top:12px}
 </head>
 <body>
 <main>
-<div class="tabs" role="tablist"><button role="tab" id="tabA" aria-selected="true">Аудио из видео</button><button role="tab" id="tabV" aria-selected="false">Уменьшить видео</button><button role="tab" id="tabS" aria-selected="false">Разделить аудио</button></div>
+<div class="tabs" role="tablist"><button role="tab" id="tabA" aria-selected="true">Аудио из видео</button><button role="tab" id="tabV" aria-selected="false">Уменьшить видео</button><button role="tab" id="tabS" aria-selected="false">Разделить аудио</button><button role="tab" id="tabP" aria-selected="false">Картинка в картинке</button></div>
 <div class="card err" id="diag">Скрипт страницы не запустился.</div>
 <script>addEventListener('error',function(e){var d=document.getElementById('diag');if(d)d.textContent='Ошибка скрипта: '+e.message+' (строка '+e.lineno+')'})</script>
 <section id="secA">
@@ -86,6 +86,16 @@ video{width:100%;max-height:60vh;margin-top:12px}
   <div id="sstat" hidden aria-live="polite"></div>
   <button class="btn alt" id="sall" hidden>Поделиться всеми частями</button>
   <div id="slist"></div>
+</div>
+</section>
+<section id="secP" hidden>
+<h1>Картинка в картинке</h1>
+<p>Видео открывается в плавающем окне поверх других приложений. Файл никуда не отправляется.</p>
+<label class="btn">Выбрать видео<input type="file" id="pick4" accept="video/*,.mp4,.mov,.m4v,.3gp,.webm"></label>
+<div class="card" id="pbox" hidden>
+  <video id="pplay" controls playsinline preload="metadata"></video>
+  <button class="btn" id="pgo">Открыть в окне</button>
+  <div id="pmsg" class="err" aria-live="polite"></div>
 </div>
 </section>
 </main>
@@ -681,9 +691,9 @@ async function compress(){
 $('vres').onchange=$('vq').onchange=$('vsize').oninput=estimate;
 $('pick2').onchange=e=>{const f=e.target.files[0];e.target.value='';offer(f)};
 function tab(name){
-  for(const k of ['A','V','S']){$('sec'+k).hidden=k!==name;$('tab'+k).setAttribute('aria-selected',k===name)}
+  for(const k of ['A','V','S','P']){$('sec'+k).hidden=k!==name;$('tab'+k).setAttribute('aria-selected',k===name)}
 }
-for(const k of ['A','V','S'])$('tab'+k).onclick=()=>tab(k);
+for(const k of ['A','V','S','P'])$('tab'+k).onclick=()=>tab(k);
 $('vgo').onclick=compress;
 $('vshare').onclick=async()=>{try{await navigator.share({files:[vfile]})}catch(e){}};
 /* ---------- деление аудио на равные куски ---------- */
@@ -878,6 +888,27 @@ $('sgo').onclick=()=>{
 $('sall').onclick=async()=>{
   try{await navigator.share({files:sfiles})}
   catch(e){if(e.name!=='AbortError')ssay('Не получилось поделиться всеми. Сохраните части по одной.',true)}
+};
+/* ---------- картинка в картинке ---------- */
+let purl=null;
+$('pick4').onchange=e=>{
+  const f=e.target.files[0];e.target.value='';
+  if(!f)return;
+  if(purl)URL.revokeObjectURL(purl);
+  purl=URL.createObjectURL(f);$('pmsg').textContent='';$('pplay').src=purl;$('pbox').hidden=false;
+};
+$('pplay').onerror=()=>$('pmsg').textContent='Этот браузер не может воспроизвести такое видео.';
+$('pgo').onclick=()=>{
+  const v=$('pplay'),fail=()=>$('pmsg').textContent='Не получилось открыть окно. Запустите видео и нажмите кнопку ещё раз.';
+  $('pmsg').textContent='';
+  try{
+    v.play().catch(()=>{});
+    /* старый Safari понимает только свой способ */
+    if(v.webkitSupportsPresentationMode?.('picture-in-picture'))v.webkitSetPresentationMode(v.webkitPresentationMode==='picture-in-picture'?'inline':'picture-in-picture');
+    else if(document.pictureInPictureElement===v)document.exitPictureInPicture().catch(fail);
+    else if(v.requestPictureInPicture)v.requestPictureInPicture().catch(fail);
+    else $('pmsg').textContent='Этот браузер не поддерживает картинку в картинке.';
+  }catch(e){fail()}
 };
 $('diag').remove();
 </script>
